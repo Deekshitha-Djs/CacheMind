@@ -1,37 +1,105 @@
+import numpy as np
 
-from app.services.embedding_service import EmbeddingService
 from app.cache.vector_store import VectorStore
+from app.services.embedding_service import EmbeddingService
+
+
+def test_vector_store_validation_and_reset():
+    # Invalid dimensions
+    for bad_dim in (0, -3, True, 3.5, "384"):
+        try:
+            VectorStore(dimension=bad_dim)
+            raise AssertionError(f"Expected ValueError for dimension={bad_dim!r}")
+        except ValueError:
+            pass
+
+    store = VectorStore(dimension=4)
+    assert store.count == 0
+    assert store.dimension == 4
+
+    # Invalid top_k
+    for bad_k in (0, -1, False, "2"):
+        try:
+            store.search([1.0, 0.0, 0.0, 0.0], top_k=bad_k)
+            raise AssertionError(f"Expected ValueError for top_k={bad_k!r}")
+        except ValueError:
+            pass
+
+    # Empty search returns consistent numpy arrays
+    scores, indices = store.search([1.0, 0.0, 0.0, 0.0])
+    assert isinstance(scores, np.ndarray) and scores.shape == (0,)
+    assert isinstance(indices, np.ndarray) and indices.shape == (0,)
+
+    # Invalid embeddings rejected
+    invalid_vectors = [
+        [1.0, 0.0],                          # wrong dimension
+        [[1.0, 0.0, 0.0, 0.0]],              # 2D shape
+        [0.0, 0.0, 0.0, 0.0],                # zero norm
+        [1.0, float("nan"), 0.0, 0.0],       # NaN
+        [1.0, float("inf"), 0.0, 0.0],       # Inf
+    ]
+    for bad_vec in invalid_vectors:
+        try:
+            store.add_vector(bad_vec)
+            raise AssertionError(f"Expected ValueError for add_vector({bad_vec!r})")
+        except ValueError:
+            pass
+    assert store.count == 0
+
+    # Caller's input vector must not be mutated in place
+    original = np.array([3.0, 4.0, 0.0, 0.0], dtype="float32")
+    original_copy = original.copy()
+    store.add_vector(original)
+    assert np.array_equal(original, original_copy)
+    assert store.count == 1
+
+    # Search rejects invalid embeddings on non-empty index
+    for bad_vec in invalid_vectors:
+        try:
+            store.search(bad_vec)
+            raise AssertionError(f"Expected ValueError for search({bad_vec!r})")
+        except ValueError:
+            pass
+
+    # reset() clears vectors while preserving custom dimension
+    store.reset()
+    assert store.count == 0
+    assert store.dimension == 4
+
+    print("[PASS] VectorStore validation, immutability, and reset")
+
 
 def test_vector_search():
-
-    # Initialize services
     embedding_service = EmbeddingService()
     vector_store = VectorStore()
 
-    # Questions to store
     questions = [
         "What is machine learning?",
         "Explain machine learning",
-        "What is the weather today?"
+        "What is the weather today?",
     ]
 
-    # Generate and store embeddings
     for question in questions:
         embedding = embedding_service.generate_embedding(question)
         vector_store.add_vector(embedding)
 
-    # Search using a new question
-    query = "Tell me about machine learning"
+    assert vector_store.count == 3
 
-    query_embedding = embedding_service.generate_embedding(query)
+    query_embedding = embedding_service.generate_embedding("Tell me about machine learning")
+    scores, indices = vector_store.search(query_embedding, top_k=3)
 
-    scores, indices = vector_store.search(query_embedding)
+    assert len(scores) == 3
+    assert len(indices) == 3
+    assert questions[int(indices[0])] in {
+        "What is machine learning?",
+        "Explain machine learning",
+    }
+    assert float(scores[0]) >= float(scores[1]) >= float(scores[2])
+    assert questions[int(indices[-1])] == "What is the weather today?"
 
-    print("\nSearch Results:")
+    print("[PASS] VectorStore semantic search ranking")
 
-    for score, index in zip(scores, indices):
-        print(f"Question: {questions[index]}")
-        print(f"Similarity: {score:.4f}\n")
 
 if __name__ == "__main__":
+    test_vector_store_validation_and_reset()
     test_vector_search()

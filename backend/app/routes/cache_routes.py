@@ -40,12 +40,12 @@ def store_in_cache(
     payload: StoreRequest,
     cache: SemanticCache = Depends(get_cache),
 ) -> StoreResponse:
-    cache.store(payload.question, payload.response)
+    result = cache.store(payload.question, payload.response)
 
     return StoreResponse(
         message="Entry stored in cache successfully",
         question=payload.question,
-        cached_entries=len(cache.cache),
+        cached_entries=result["cached_entries"],
     )
 
 
@@ -53,12 +53,7 @@ def store_in_cache(
 def get_cache_stats(
     cache: SemanticCache = Depends(get_cache),
 ) -> CacheStatsResponse:
-    stats = cache.get_statistics()
-
-    return CacheStatsResponse(
-        **stats,
-        cached_entries=len(cache.cache),
-    )
+    return CacheStatsResponse(**cache.get_statistics())
 
 
 @router.delete("", response_model=ClearCacheResponse)
@@ -69,5 +64,5 @@ def clear_cache(
 
     return ClearCacheResponse(
         message="Cache cleared successfully",
-        cached_entries=len(cache.cache),
+        cached_entries=cache.get_statistics()["cached_entries"],
     )

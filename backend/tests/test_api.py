@@ -47,8 +47,11 @@ def test_api_endpoints():
         )
         assert store_response.status_code == 200
         store_data = store_response.json()
-        assert store_data["question"] == "What is machine learning?"
-        assert store_data["cached_entries"] == 1
+        assert store_data == {
+            "message": "Entry stored in cache successfully",
+            "question": "What is machine learning?",
+            "cached_entries": 1,
+        }
         print("[PASS] POST /cache/store")
 
         # 5. Semantically similar query -> cache hit
@@ -64,10 +67,45 @@ def test_api_endpoints():
             "Machine learning is a branch of AI that enables computers to learn from data."
         )
         assert isinstance(hit_data["similarity"], float)
-        assert hit_data["similarity"] >= 0.75
+        assert 0.75 <= hit_data["similarity"] <= 1.0
         print(f"[PASS] POST /cache/query (hit, similarity={hit_data['similarity']:.4f})")
 
-        # 6. Unrelated query -> cache miss
+        # 6. Duplicate store (case/whitespace variant) updates response in place
+        duplicate_store = client.post(
+            "/cache/store",
+            json={
+                "question": "  what   is machine learning? ",
+                "response": "Updated machine learning answer.",
+            },
+        )
+        assert duplicate_store.status_code == 200
+        assert duplicate_store.json()["cached_entries"] == 1
+
+        updated_query = client.post(
+            "/cache/query",
+            json={"question": "WHAT IS MACHINE LEARNING?"},
+        )
+        assert updated_query.status_code == 200
+        assert updated_query.json() == {
+            "cache_hit": True,
+            "response": "Updated machine learning answer.",
+            "matched_question": "What is machine learning?",
+            "similarity": 1.0,
+        }
+        print("[PASS] POST /cache/store (exact duplicate updates in place)")
+
+        # 7. Distinct semantically similar question stays a separate entry
+        distinct_store = client.post(
+            "/cache/store",
+            json={
+                "question": "Explain machine learning",
+                "response": "Distinct phrasing response.",
+            },
+        )
+        assert distinct_store.status_code == 200
+        assert distinct_store.json()["cached_entries"] == 2
+
+        # 8. Unrelated query -> cache miss
         miss_response = client.post(
             "/cache/query",
             json={"question": "What is the weather today?"},
@@ -81,19 +119,23 @@ def test_api_endpoints():
         }
         print("[PASS] POST /cache/query (unrelated miss)")
 
-        # 7. Cache statistics
+        # 9. Cache statistics (exact counts and invariant)
         stats_response = client.get("/cache/stats")
         assert stats_response.status_code == 200
-        assert stats_response.json() == {
-            "total_queries": 3,
-            "cache_hits": 1,
+        stats_data = stats_response.json()
+        assert stats_data == {
+            "total_queries": 4,
+            "cache_hits": 2,
             "cache_misses": 2,
-            "hit_rate": 33.33,
-            "cached_entries": 1,
+            "hit_rate": 50.0,
+            "cached_entries": 2,
         }
+        assert stats_data["total_queries"] == (
+            stats_data["cache_hits"] + stats_data["cache_misses"]
+        )
         print("[PASS] GET /cache/stats")
 
-        # 8. Input validation (blank, whitespace-only, missing fields)
+        # 10. Input validation (blank, whitespace-only, missing fields)
         invalid_payloads = [
             ("/cache/query", {"question": ""}),
             ("/cache/query", {"question": "   \t\n  "}),
@@ -109,7 +151,7 @@ def test_api_endpoints():
             assert res.status_code == 422, f"Expected 422 for {path} {payload}, got {res.status_code}"
         print("[PASS] Input validation (422 for blank/whitespace/missing fields)")
 
-        # 9. Clear cache and confirm reset
+        # 11. Clear cache and confirm reset
         clear_response = client.delete("/cache")
         assert clear_response.status_code == 200
         assert clear_response.json() == {
