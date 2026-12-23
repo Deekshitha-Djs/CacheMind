@@ -1,16 +1,23 @@
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.cache.semantic_cache import SemanticCache
 from app.routes.cache_routes import router as cache_router
+from app.services.gemini_service import GeminiService
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(dotenv_path=BACKEND_DIR / ".env")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.cache = SemanticCache()
+    app.state.gemini_service = GeminiService()
     yield
 
 
