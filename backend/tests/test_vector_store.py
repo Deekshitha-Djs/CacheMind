@@ -61,12 +61,37 @@ def test_vector_store_validation_and_reset():
         except ValueError:
             pass
 
+    # prepare_vector / add_prepared_vector / truncate
+    store.reset()
+    prepared_a = store.prepare_vector([1.0, 0.0, 0.0, 0.0])
+    prepared_b = store.prepare_vector([0.0, 1.0, 0.0, 0.0])
+    store.add_prepared_vector(prepared_a)
+    store.add_prepared_vector(prepared_b)
+    assert store.count == 2
+
+    for bad_target in (-1, 3, True, 1.5):
+        try:
+            store.truncate(bad_target)
+            raise AssertionError(f"Expected ValueError for truncate({bad_target!r})")
+        except ValueError:
+            pass
+
+    store.truncate(1)
+    assert store.count == 1
+    trunc_scores, trunc_indices = store.search([1.0, 0.0, 0.0, 0.0], top_k=1)
+    assert int(trunc_indices[0]) == 0
+    assert float(trunc_scores[0]) > 0.99
+
+    store.truncate(0)
+    assert store.count == 0
+
     # reset() clears vectors while preserving custom dimension
+    store.add_prepared_vector(prepared_a)
     store.reset()
     assert store.count == 0
     assert store.dimension == 4
 
-    print("[PASS] VectorStore validation, immutability, and reset")
+    print("[PASS] VectorStore validation, immutability, truncate, and reset")
 
 
 def test_vector_search():

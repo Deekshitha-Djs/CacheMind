@@ -34,9 +34,34 @@ class VectorStore:
         faiss.normalize_L2(normalized)
         return normalized
 
+    def prepare_vector(self, embedding) -> np.ndarray:
+        return self._prepare_vector(embedding)
+
+    def add_prepared_vector(self, vector: np.ndarray):
+        self.index.add(vector)
+
     def add_vector(self, embedding):
         vector = self._prepare_vector(embedding)
-        self.index.add(vector)
+        self.add_prepared_vector(vector)
+
+    def truncate(self, target_count: int):
+        if (
+            isinstance(target_count, bool)
+            or not isinstance(target_count, int)
+            or not (0 <= target_count <= self.index.ntotal)
+        ):
+            raise ValueError("target_count must be an integer between 0 and index size.")
+
+        if target_count == self.index.ntotal:
+            return
+
+        if target_count == 0:
+            self.index.reset()
+            return
+
+        vectors = self.index.reconstruct_n(0, target_count)
+        self.index.reset()
+        self.index.add(vectors)
 
     def search(self, embedding, top_k=3):
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:

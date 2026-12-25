@@ -1,8 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tempfile
 
 import numpy as np
 
 from app.cache.semantic_cache import SemanticCache
+from app.database.cache_repository import CacheRepository
 
 
 def _assert_raises_value_error(fn, label):
@@ -157,5 +160,163 @@ def test_semantic_cache_engine():
     print("[PASS] SemanticCache engine regression tests")
 
 
+def test_semantic_cache_persistence_and_rollback():
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        db_path = Path(tmp_dir) / "semantic_cache.db"
+        repo = CacheRepository(db_path)
+        repo.initialize()
+
+        # 1. Persist entries and an exact duplicate update
+        cache_a = SemanticCache(similarity_threshold=0.75, repository=repo)
+        cache_a.store("What is machine learning?", "Old ML answer.")
+        cache_a.store("  what is machine learning?  ", "Updated ML answer.")
+        cache_a.store("What is Docker?", "A containerization platform.")
+        assert repo.count_entries() == 2
+        assert cache_a.vector_store.count == len(cache_a.cache) == 2
+
+        # 2. Simulate restart: fresh SemanticCache reloads rows and rebuilds FAISS
+        cache_b = SemanticCache(similarity_threshold=0.75, repository=repo)
+        assert cache_b.vector_store.count == len(cache_b.cache) == 2
+        # Session-scoped stats reset to zero while cached_entries reflects persisted rows
+        assert cache_b.get_statistics() == {
+            "total_queries": 0,
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "hit_rate": 0.0,
+            "cached_entries": 2,
+        }
+
+        exact_hit = cache_b.search("WHAT IS MACHINE LEARNING?")
+        assert exact_hit is not None
+        assert exact_hit["response"] == "Updated ML answer."
+        assert exact_hit["similarity"] == 1.0
+
+        semantic_hit = cache_b.search("Explain machine learning")
+        assert semantic_hit is not None
+        assert semantic_hit["matched_question"] == "What is machine learning?"
+        assert semantic_hit["response"] == "Updated ML answer."
+
+        # 3. External out-of-band duplicate in SQLite must NOT be overwritten by insert_entry
+        repo.insert_entry(
+            "what is rust?",
+            "What is Rust?",
+            "External original response.",
+        )
+        _assert_raises_value_error(
+            lambda: cache_b.store("  ", "ignored"),
+            "invalid store before sync check",
+        )
+        try:
+            cache_b.store("What is Rust?", "Should not overwrite external row.")
+            raise AssertionError("Expected RuntimeError for out-of-sync duplicate insert")
+        except RuntimeError:
+            pass
+        assert cache_b.vector_store.count == len(cache_b.cache) == 2
+        rows_by_key = {r["normalized_question"]: r for r in repo.list_entries()}
+        assert rows_by_key["what is rust?"]["response"] == "External original response."
+        repo.delete_entry("what is rust?")
+        assert repo.count_entries() == 2
+
+        # 4. Simulated SQLite failure leaves memory, FAISS, and stats unchanged
+        original_insert = repo.insert_entry
+
+        def failing_insert(*_args, **_kwargs):
+            raise RuntimeError("Simulated SQLite write failure")
+
+        repo.insert_entry = failing_insert
+        try:
+            cache_b.store("What is Kubernetes?", "Container orchestration.")
+            raise AssertionError("Expected RuntimeError from failing_insert")
+        except RuntimeError:
+            pass
+        finally:
+            repo.insert_entry = original_insert
+        assert cache_b.vector_store.count == len(cache_b.cache) == 2
+        assert repo.count_entries() == 2
+
+        # 5. Post-commit failure during FAISS add rolls back SQLite and memory
+        original_add_prepared = cache_b.vector_store.add_prepared_vector
+
+        def failing_add_prepared(_vec):
+            raise RuntimeError("Simulated FAISS add failure")
+
+        cache_b.vector_store.add_prepared_vector = failing_add_prepared
+        try:
+            cache_b.store("What is Redis?", "In-memory key-value store.")
+            raise AssertionError("Expected RuntimeError from failing_add_prepared")
+        except RuntimeError:
+            pass
+        finally:
+            cache_b.vector_store.add_prepared_vector = original_add_prepared
+        assert cache_b.vector_store.count == len(cache_b.cache) == 2
+        assert repo.count_entries() == 2
+
+        # 6. Post-commit failure AFTER FAISS add rolls back FAISS (truncate), memory, and SQLite
+        class FailingAppendList(list):
+            def __init__(self, initial, fail_next=False):
+                super().__init__(initial)
+                self.fail_next = fail_next
+
+            def append(self, item):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("Simulated memory append failure")
+                return super().append(item)
+
+        original_cache_list = cache_b.cache
+        cache_b.cache = FailingAppendList(original_cache_list, fail_next=True)
+        try:
+            cache_b.store("What is GraphQL?", "Query language for APIs.")
+            raise AssertionError("Expected RuntimeError from FailingAppendList")
+        except RuntimeError:
+            pass
+        cache_b.cache = list(cache_b.cache)
+        assert cache_b.vector_store.count == len(cache_b.cache) == 2
+        assert repo.count_entries() == 2
+        assert "what is graphql?" not in cache_b._question_to_index
+
+        # 7. clear_cache failure on SQLite preserves in-memory state and FAISS
+        original_clear = repo.clear_entries
+
+        def failing_clear():
+            raise RuntimeError("Simulated SQLite clear failure")
+
+        repo.clear_entries = failing_clear
+        try:
+            cache_b.clear_cache()
+            raise AssertionError("Expected RuntimeError from failing_clear")
+        except RuntimeError:
+            pass
+        finally:
+            repo.clear_entries = original_clear
+        assert cache_b.vector_store.count == len(cache_b.cache) == 2
+        assert repo.count_entries() == 2
+
+        # 8. clear_cache removes persisted rows so a fresh reload starts empty
+        cache_b.clear_cache()
+        assert repo.count_entries() == 0
+        cache_c = SemanticCache(similarity_threshold=0.75, repository=repo)
+        assert cache_c.vector_store.count == len(cache_c.cache) == 0
+
+        # 9. Invalid persisted rows fail startup loudly with ValueError
+        bad_cases = [
+            ("empty question", "what is bad?", "   ", "Valid response"),
+            ("empty response", "what is bad?", "What is bad?", "   "),
+            ("mismatched key", "wrong key", "What is bad?", "Valid response"),
+        ]
+        for label, norm_key, question, response in bad_cases:
+            bad_db = Path(tmp_dir) / f"bad_{label.replace(' ', '_')}.db"
+            bad_repo = CacheRepository(bad_db)
+            bad_repo.initialize()
+            bad_repo.insert_entry(norm_key, question, response)
+            _assert_raises_value_error(
+                lambda r=bad_repo: SemanticCache(similarity_threshold=0.75, repository=r),
+                f"invalid DB row ({label})",
+            )
+
+    print("[PASS] SemanticCache SQLite persistence, startup validation, and rollback tests")
+
+
 if __name__ == "__main__":
     test_semantic_cache_engine()
+    test_semantic_cache_persistence_and_rollback()
